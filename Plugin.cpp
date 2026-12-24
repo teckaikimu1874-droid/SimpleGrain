@@ -5,7 +5,9 @@ static constexpr int kColumns = 360, kDots = 64;
 static juce::String jp(const char* s) { return juce::String::fromUTF8(s); }
 static juce::Font font(float h, int style = juce::Font::plain) { return juce::Font(juce::FontOptions("Meiryo UI", h, style)); }
 
-struct Grain { bool active = false; double pos = 0, step = 1; int age = 0, len = 1; float amp = 0, left = 1, right = 1; };
+struct Grain { bool active = false; double pos = 0, step = 1; int age = 0, len = 1; float amp = 0, left = 1, right = 1;
+    // 水っぽさ用：音程の滑りと、粒ごとのバンドパスフィルター
+    double glide = 1; float water = 0, g = 0.1f, k = 1, ic1[2] {}, ic2[2] {}; };
 
 class SimpleGrain : public juce::AudioProcessor
 {
@@ -33,6 +35,7 @@ public:
         add("pan", "Pan Spread", 0.0f, 1.0f, 0.5f);
         add("mix", "Mix", 0.0f, 1.0f, 0.5f);
         add("gain", "Gain", 0.0f, 2.0f, 1.0f);
+        add("water", "Water", 0.0f, 1.0f, 0.6f);
         l.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"freeze", 1}, "Freeze", false));
         return l;
     }
@@ -54,6 +57,8 @@ public:
         for (auto& g : grains) g.active = false;
         for (auto& p : peaks) p = 0.0f;
         for (auto& d : dots) d = -1.0f;
+        reverb.setSampleRate(sr);
+        reverb.reset();
         mix.reset(sr, 0.02); gain.reset(sr, 0.02);
         mix.setCurrentAndTargetValue(value("mix"));
         gain.setCurrentAndTargetValue(value("gain"));
@@ -69,6 +74,13 @@ public:
         const int perColumn = juce::jmax(1, (int) (rate * kRange / kColumns));
         mix.setTargetValue(value("mix"));
         gain.setTargetValue(value("gain"));
+
+        const float water = value("water");
+        juce::Reverb::Parameters rv;
+        rv.roomSize = 0.75f; rv.damping = 0.25f; rv.width = 1.0f;
+        rv.dryLevel = 0.5f;               // JUCE側で2倍されるので原寸
+        rv.wetLevel = 0.2f * water;
+        reverb.setParameters(rv);
 
         for (int i = 0; i < buffer.getNumSamples(); ++i)
         {
@@ -88,7 +100,13 @@ public:
                 write = (write + 1) % size;
             }
 
-            if (--wait <= 0) { spawn(freeze); wait = (int) (rate / value("density")); }
+            if (--wait <= 0)
+            {
+                spawn(freeze);
+                // 水が多いほど、粒の間隔を不規則にする
+                const float jitter = 1.0f + water * (random.nextFloat() * 1.6f - 0.8f);
+                wait = juce::jmax(1, (int) (rate / value("density") * jitter));
+            }
 
             float wet[2] = { 0, 0 };
             for (auto& g : grains)
@@ -96,16 +114,34 @@ public:
                 if (! g.active) continue;
                 const int a = (int) g.pos, b = (a + 1) % size;
                 const float frac = (float) (g.pos - a);
-                const float env = (0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * g.age / g.len)) * g.amp;
+                const float t = (float) g.age / (float) g.len;
+                const float hann = 0.5f - 0.5f * std::cos(juce::MathConstants<float>::twoPi * t);
+                // 水滴の形：すぐ立ち上がって、すっと消える
+                const float drop = juce::jmin(1.0f, t * 12.0f) * std::exp(-3.5f * t) * (1.0f - t) * 1.6f;
+                const float env = (hann + g.water * (drop - hann)) * g.amp;
+                const float a1 = 1.0f / (1.0f + g.g * (g.g + g.k)), a2 = g.g * a1, a3 = g.g * a2;
                 for (int ch = 0; ch < chans; ++ch)
                 {
                     const float* s = ring.getReadPointer(ch);
                     const float pan = chans == 1 ? 1.0f : (ch == 0 ? g.left : g.right);
-                    wet[ch] += (s[a] + frac * (s[b] - s[a])) * env * pan;
+                    const float x = s[a] + frac * (s[b] - s[a]);
+                    const float v3 = x - g.ic2[ch];
+                    const float v1 = a1 * g.ic1[ch] + a2 * v3;
+                    const float v2 = g.ic2[ch] + a2 * g.ic1[ch] + a3 * v3;
+                    g.ic1[ch] = 2.0f * v1 - g.ic1[ch];
+                    g.ic2[ch] = 2.0f * v2 - g.ic2[ch];
+                    const float band = g.k * v1;
+                    const float out = x + g.water * (band * 2.2f + x * 0.25f - x);
+                    wet[ch] += out * env * pan;
                 }
                 g.pos = std::fmod(g.pos + g.step, (double) size);
+                g.step *= g.glide;
+                g.g = juce::jmin(2.0f, g.g * (float) g.glide);
                 if (++g.age >= g.len) g.active = false;
             }
+
+            if (chans == 2) reverb.processStereo(&wet[0], &wet[1], 1);
+            else            reverb.processMono(&wet[0], 1);
 
             const float m = mix.getNextValue(), v = gain.getNextValue();
             for (int ch = 0; ch < chans; ++ch)
@@ -127,7 +163,7 @@ public:
     const juce::String getName() const override { return "SimpleGrain"; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 2.5; }
+    double getTailLengthSeconds() const override { return 5.0; }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
     void setCurrentProgram(int) override {}
@@ -148,12 +184,24 @@ private:
         {
             if (g.active) continue;
             const int size = ring.getNumSamples();
-            g.step = std::pow(2.0, value("pitch") / 12.0);
-            g.len = juce::jmax(2, (int) (value("size") * 0.001 * rate));
+            const float water = value("water");
+            // ときどきオクターブや5度上の粒を混ぜて、キラッとさせる
+            double semi = value("pitch");
+            if (random.nextFloat() < water * 0.4f) semi += random.nextBool() ? 12.0 : 7.0;
+            const double rise = water * (4.0 + 8.0 * random.nextDouble()); // 粒の中で上がる半音数
+            g.step = juce::jmin(4.0, std::pow(2.0, semi / 12.0));
+            const double endStep = juce::jmin(4.0, g.step * std::pow(2.0, rise / 12.0));
+            g.len = juce::jmax(2, (int) (value("size") * (1.0f - 0.55f * water) * 0.001 * rate));
+            g.glide = std::pow(endStep / g.step, 1.0 / g.len);
+            const float cutoff = juce::jmin((float) (rate * 0.2), 400.0f * std::pow(10.0f, random.nextFloat())); // 400〜4000Hz
+            g.g = std::tan(juce::MathConstants<float>::pi * cutoff / (float) rate);
+            g.k = 1.0f / (1.5f + 5.0f * random.nextFloat());
+            g.water = water;
+            g.ic1[0] = g.ic1[1] = g.ic2[0] = g.ic2[1] = 0.0f;
             double back = value("position") + (random.nextDouble() - 0.5) * value("spray");
             back = juce::jlimit(0.0, 1.0, back) * kRange * rate;
             // 再生が録音位置を追い越さないようにする
-            const double minBack = (freeze ? g.step : juce::jmax(0.0, g.step - 1.0)) * g.len + 2.0;
+            const double minBack = (freeze ? endStep : juce::jmax(0.0, endStep - 1.0)) * g.len + 2.0;
             back = juce::jmax(back, minBack);
             g.pos = std::fmod(write - back + size, (double) size);
             g.age = 0;
@@ -169,6 +217,7 @@ private:
 
     juce::AudioBuffer<float> ring;
     juce::Random random;
+    juce::Reverb reverb;
     Grain grains[kDots];
     juce::SmoothedValue<float> mix, gain;
     double rate = 44100;
@@ -263,10 +312,11 @@ struct Wave : juce::Component
 };
 
 struct Info { const char *id, *name, *hint; int x; };
-static const Info kInfo[8] = {
+static const Info kInfo[9] = {
     { "size", "長さ", "1粒の長さ", 10 }, { "density", "密度", "1秒の粒の数", 100 }, { "pitch", "音程", "半音単位", 190 },
     { "position", "位置", "何秒前の音か", 290 }, { "spray", "ばらつき", "位置のランダムさ", 380 }, { "pan", "広がり", "左右に散らす", 470 },
-    { "mix", "ミックス", "原音 ⇔ 粒", 570 }, { "gain", "音量", "全体の出力", 660 } };
+    { "mix", "ミックス", "原音 ⇔ 粒", 570 }, { "gain", "音量", "全体の出力", 660 },
+    { "water", "水", "水っぽさ", 760 } };
 
 class Editor : public juce::AudioProcessorEditor, private juce::Timer
 {
@@ -274,7 +324,7 @@ public:
     explicit Editor(SimpleGrain& p) : AudioProcessorEditor(p), wave(p)
     {
         setLookAndFeel(&look);
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 9; ++i)
         {
             auto& k = knobs[i];
             const juce::String id = kInfo[i].id;
@@ -300,7 +350,7 @@ public:
         freezeLink = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(p.params, "freeze", freeze);
         addAndMakeVisible(freeze);
         addAndMakeVisible(wave);
-        setSize(760, 440);
+        setSize(860, 440);
         startTimerHz(30);
     }
     ~Editor() override { setLookAndFeel(nullptr); }
@@ -313,9 +363,9 @@ public:
         g.setFont(font(22.0f, juce::Font::bold));
         g.drawText("SimpleGrain", 14, 8, 200, 32, juce::Justification::centredLeft);
 
-        const char* titles[] = { "粒のかたち", "取り出す場所", "出力" };
-        const juce::Rectangle<int> panels[] = { { 10, 225, 270, 205 }, { 290, 225, 270, 205 }, { 570, 225, 180, 205 } };
-        for (int i = 0; i < 3; ++i)
+        const char* titles[] = { "粒のかたち", "取り出す場所", "出力", "しずく" };
+        const juce::Rectangle<int> panels[] = { { 10, 225, 270, 205 }, { 290, 225, 270, 205 }, { 570, 225, 180, 205 }, { 760, 225, 90, 205 } };
+        for (int i = 0; i < 4; ++i)
         {
             g.setColour(juce::Colours::white.withAlpha(0.10f));
             g.fillRoundedRectangle(panels[i].toFloat(), 14.0f);
@@ -337,9 +387,9 @@ public:
     }
     void resized() override
     {
-        freeze.setBounds(530, 10, 220, 30);
-        wave.setBounds(10, 48, 740, 166);
-        for (int i = 0; i < 8; ++i) knobs[i].setBounds(kInfo[i].x, 280, 90, 116);
+        freeze.setBounds(630, 10, 220, 30);
+        wave.setBounds(10, 48, 840, 166);
+        for (int i = 0; i < 9; ++i) knobs[i].setBounds(kInfo[i].x, 280, 90, 116);
     }
 
 private:
@@ -347,9 +397,9 @@ private:
 
     GlassLook look;
     Wave wave;
-    juce::Slider knobs[8];
+    juce::Slider knobs[9];
     juce::TextButton freeze;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> links[8];
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> links[9];
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> freezeLink;
 };
 
